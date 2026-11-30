@@ -1,0 +1,234 @@
+---
+title: "Factorie-IA - Agente de Desarrollo Autonomo Multi-Agente"
+summary: "Agente de desarrollo autonomo construido sobre strands-harness: recibe una tarea en lenguaje natural y trabaja en un loop (entender, cambiar, verificar) hasta dejarla resuelta y verificada de verdad. Un orquestador delega en especialistas (spec, UX/UI, codigo, testing), con politicas de terminal, presupuesto de tokens, memoria persistente en SQLite y un panel web en React para seguir el flujo de agentes en vivo."
+tags:
+    - Python
+    - Strands Agents
+    - Multi-Agent
+    - LLM
+    - NVIDIA Nemotron
+    - MCP
+    - React
+    - Starlette
+    - SQLite
+startDate: 2026-11-01
+endDate: 2026-11-29
+author: Deilhers Perez de Leon
+url: https://github.com/Dei-web/Factorie-software
+cover: './images/factorie-harness/portada.jpeg'
+ogImage: './images/factorie-harness/portada.jpeg'
+---
+
+## Tabla de Contenidos
+1. [Descripcion General](#descripcion-general)
+2. [Arquitectura](#arquitectura)
+3. [Modo Equipo: Orquestador y Especialistas](#modo-equipo-orquestador-y-especialistas)
+4. [Verificacion Real](#verificacion-real)
+5. [Seguridad y Politicas](#seguridad-y-politicas)
+6. [Optimizacion de Tokens](#optimizacion-de-tokens)
+7. [Observabilidad y Panel Web](#observabilidad-y-panel-web)
+8. [Stack Tecnologico](#stack-tecnologico)
+9. [Estructura del Proyecto](#estructura-del-proyecto)
+10. [Desafios y Aprendizajes](#desafios-y-aprendizajes)
+11. [Roadmap](#roadmap)
+
+---
+
+## Descripcion General
+
+**Factorie-IA** es un agente de desarrollo autonomo. Le das una tarea en lenguaje natural — *"crea una API REST en FastAPI con arquitectura hexagonal"*, *"la calculadora esta fallando"* — y trabaja en un loop **entender → cambiar → verificar → repetir** hasta dejarla resuelta: compila, corre los tests, levanta el servidor y revisa la interfaz renderizada.
+
+Esta construido sobre [`strands-harness`](https://pypi.org/project/strands-harness/) con un modelo compatible con la API de OpenAI (por defecto **NVIDIA Nemotron**, gratuito), y expone tres canales de entrada: **CLI**, **bot de Telegram** y un **panel web** en React.
+
+Caracteristicas principales:
+
+- **Un proyecto por conversacion**: cada tarea nueva crea su carpeta aislada en `generated_projects/`.
+- **Conversaciones continuas**: el historial se persiste en SQLite y en sesiones de Strands, asi que se puede pedir *"ahora agregale autenticacion con JWT"* o reiniciar el proceso y continuar.
+- **Human-in-the-loop**: si el agente necesita una decision que solo el usuario puede tomar, se detiene con un *interrupt* y la respuesta continua la misma ejecucion.
+- **Configurable sin tocar codigo**: modelo, prompts, reglas, permisos, tools, servidores MCP y hooks se editan desde el panel.
+
+---
+
+## Arquitectura
+
+El proyecto sigue una **arquitectura hexagonal (puertos y adaptadores)**: los canales de entrada y el motor del agente son intercambiables. Todos los adaptadores hablan con el mismo caso de uso (`SubmitTask`) a traves del puerto `TaskInput`.
+
+```mermaid
+flowchart LR
+    CLI["CLI"] --> Port["Puerto TaskInput"]
+    TG["Bot Telegram"] --> Port
+    WEB["Panel Web<br/>(Starlette + React)"] --> Port
+    Port --> Service["SubmitTask<br/>conversaciones + interrupts"]
+    Service --> Router["Router auto<br/>single vs team"]
+    Router --> Engine["strands-harness<br/>Agente / Orquestador"]
+    Engine --> Sandbox["WorkdirSandbox<br/>generated_projects/&lt;proyecto&gt;"]
+    Engine --> Hooks["Hooks<br/>politicas + budget + tracer"]
+    Hooks --> DB[("SQLite<br/>ejecuciones + eventos")]
+    DB -->|SSE| WEB
+```
+
+### Router automatico: agente unico o equipo
+
+No toda tarea merece cuatro agentes. El modulo `routing.py` decide el modo de ejecucion en dos fases:
+
+1. **Clasificador por reglas (sin coste)**: puntua la tarea con expresiones regulares segun si construye algo nuevo, el tipo de producto (API, web, bot, dashboard...), cuantos **dominios** toca (frontend, backend, datos, auth, pagos, tiempo real, infra, tests, integraciones), si el proyecto esta vacio y si es un cambio puntual.
+2. **Desempate con el modelo (opcional)**: solo en la franja dudosa se hace una llamada minima (~300 tokens de entrada, 1 palabra de salida). Si falla, se elige agente unico, la opcion mas barata.
+
+---
+
+## Modo Equipo: Orquestador y Especialistas
+
+En modo equipo el **orquestador no escribe codigo**: entiende la peticion, la divide, delega y valida lo que cada especialista entrega. Solo tiene acceso a `read`, `subagent`, `handoff_to_user` y `todo_write`.
+
+| Especialista | Responsabilidad |
+|---|---|
+| **spec_writer** | Convierte la peticion en una especificacion con criterios de aceptacion |
+| **ux_ui_agent** | Define el sistema visual, componentes y experiencia de la interfaz |
+| **coding_agent** | Implementa los cambios (shell, read, write, edit) |
+| **testing_agent** | Escribe y ejecuta pruebas, verifica servidores e interfaces |
+
+| Peticion | Flujo tipico |
+|---|---|
+| App o funcionalidad nueva con varias piezas | spec_writer → ux_ui_agent → coding_agent → testing_agent |
+| Funcionalidad acotada y clara | coding_agent → testing_agent |
+| Bug, refactor o cambio pequeño | coding_agent → testing_agent |
+
+Decisiones de diseño relevantes:
+
+- **Delegacion sincrona**: las tareas en segundo plano de strands-harness estan desactivadas. Con ellas `subagent` volvia al instante y el orquestador seguia sin esperar el informe; asi, cada delegacion espera el resultado y las aprobaciones o preguntas del especialista llegan como *interrupt*.
+- **Especialistas bajo demanda**: se crean en cada llamada a `subagent` con el **mismo sandbox y los mismos hooks** que el orquestador, de modo que las politicas de terminal y la trazabilidad les aplican igual.
+- **Modelo por especialista**: cada agente puede usar su propio modelo (por ejemplo, uno mas fuerte para planificar y uno gratuito para el grueso del codigo).
+
+---
+
+## Verificacion Real
+
+El principio es que *"parece que funciona"* no cuenta. El agente dispone de tools propias para obtener evidencia:
+
+| Tool | Que hace |
+|---|---|
+| `shell` (sandbox) | Ejecuta comandos dentro del proyecto generado con un **entorno limpio**, sin heredar el virtualenv del harness |
+| `server_check` | Arranca un servidor, le hace peticiones y **siempre** lo detiene (sin procesos colgados) |
+| `screenshot` | Renderiza la pagina en Chromium headless y devuelve la imagen al modelo (con vision) para que critique y corrija la UI |
+| `todo_write` | Plan de pasos visible para el usuario en tareas de varias etapas |
+| `handoff_to_user` | Pregunta al usuario solo cuando esta realmente bloqueado |
+| MCP (Playwright y otros) | Servidores MCP configurables desde el panel |
+
+El `WorkdirSandbox` resuelve todas las rutas relativas al proyecto activo y fija el directorio de trabajo, de modo que los archivos del agente nunca terminan fuera de `generated_projects/<proyecto>/`.
+
+---
+
+## Seguridad y Politicas
+
+Como el agente ejecuta comandos en la maquina, se implementaron **hooks de Strands** (`BeforeToolCallEvent` / `AfterToolCallEvent`) que aplican reglas deterministas antes de cada tool:
+
+- **Permisos de terminal**: cada comando de `shell` se compara con reglas glob sobre el comando completo; la primera que coincide gana:
+  - `allow` → se ejecuta.
+  - `ask` → la ejecucion se pausa y pide aprobacion al usuario (CLI, Telegram o panel).
+  - `deny` → se bloquea.
+- **Hooks configurables**: reglas antes/despues de cualquier tool para bloquear, pedir aprobacion, ejecutar un comando y añadir su salida al resultado (por ejemplo, un linter tras cada `edit`) o dejar una nota al agente.
+- **Anti-bucles**: una misma llamada identica que falla dos veces seguidas se bloquea en el siguiente intento, evitando que el modelo gaste tokens repitiendo el mismo error.
+
+---
+
+## Optimizacion de Tokens
+
+Trabajar con modelos gratuitos y contextos limitados obligo a medir y recortar el consumo:
+
+- **Prompts compactos**: versiones condensadas de los prompts de cada rol. Como el prompt de sistema se reenvia en cada llamada, recortar unos miles de tokens se multiplica por cada turno de cada agente.
+- **Estrategia de contexto "saver"**:
+  - `large_tool_offloading`: resultados de tools de mas de ~2500 tokens se reducen a una vista previa.
+  - `stale_tool_cleanup`: resultados de hace mas de 5 mensajes se apartan.
+  - `proactive_summarization`: resume lo antiguo al 70 % de la ventana de contexto.
+  - `overflow_protection`: evita desbordes.
+  - Lo apartado sigue disponible mediante `retrieve_context`.
+- **Presupuesto de tokens por peticion** (`TokenBudget`): antes de cada llamada al modelo suma lo gastado por el orquestador y todos sus especialistas; si se supera, la peticion se cierra de forma ordenada con lo hecho hasta ese momento.
+- **`todo_write` en modo auto**: solo se activa donde compensa (orquestador o tareas de varios pasos).
+
+---
+
+## Observabilidad y Panel Web
+
+Un `FlowTracer` registrado como hook captura cada evento del flujo — invocaciones de agentes, llamadas al modelo, tools, uso de tokens, decisiones del router, fallos — y lo guarda en SQLite (`data/harness.db`, modo WAL). El servidor **Starlette + Uvicorn** los expone por **Server-Sent Events**, asi el panel muestra en vivo tambien lo que se lanza desde la CLI o Telegram.
+
+| Endpoint | Funcion |
+|---|---|
+| `GET /api/overview` | Resumen de ejecuciones |
+| `GET /api/stream` | Stream SSE de eventos en tiempo real |
+| `GET /api/executions/:id/events` | Eventos de una ejecucion |
+| `GET /api/executions/:id/files` · `/file` | Explorador de archivos del proyecto generado |
+| `POST /api/web/message` · `/reply` | Enviar tareas y responder a preguntas/aprobaciones |
+| `POST /api/web/stop` · `/reset` · `/project` | Control de la ejecucion y del proyecto activo |
+
+El panel (React 19 + Vite + TypeScript) incluye:
+
+- **Mapa de delegaciones** entre orquestador y especialistas.
+- **Linea de tiempo por agente**: modelo usado, tools, esperas y fallos.
+- **KPIs de tokens** y estado de tareas (`todo_write`).
+- **Visor de codigo estilo nvim** con resaltado de sintaxis (Shiki) y vista de diffs.
+- **Configuracion editable**: modelo y API key, prompts, reglas, permisos de terminal, tools, MCP y hooks. Se guarda en `data/factorie_config.json` y se aplica en el siguiente mensaje sin perder el historial.
+
+---
+
+## Stack Tecnologico
+
+### Backend / Agente
+| Tecnologia | Uso |
+|---|---|
+| **Python 3.12 + uv** | Lenguaje y gestor de dependencias |
+| **strands-harness / Strands Agents** | Loop del agente, subagentes, hooks, gestion de contexto |
+| **NVIDIA Nemotron (API OpenAI-compatible)** | Modelo por defecto, intercambiable |
+| **MCP** | Servidores de herramientas externas (Playwright, etc.) |
+| **Pydantic** | Modelos de configuracion y memoria |
+| **SQLite** | Ejecuciones, conversaciones y eventos de trazabilidad |
+| **Starlette + Uvicorn** | API del panel y stream SSE |
+| **python-telegram-bot** | Canal de entrada por Telegram |
+
+### Frontend (Panel)
+| Tecnologia | Uso |
+|---|---|
+| **React 19 + TypeScript** | Interfaz del panel |
+| **Vite** | Build y servidor de desarrollo |
+| **Shiki** | Resaltado de codigo en el visor |
+| **react-markdown + remark-gfm** | Render de informes de los agentes |
+
+---
+
+## Estructura del Proyecto
+
+<pre class="file-tree"><code>src/harness/
+├── main.py                 # Punto de entrada (CLI / Telegram)
+├── factorie.py             # Ensambla agente + sesion + proyecto por conversacion
+├── routing.py              # Modo auto: agente unico vs equipo
+├── adapters/inbound/       # CLI, Telegram y servidor web (Starlette)
+├── aplication/
+│   ├── port/               # Contrato de entrada (submit / reset)
+│   └── services/           # Conversaciones, interrupts y continuidad
+├── agents/                 # Orquestador y especialistas
+├── prompts/                # Prompts completos y compactos por rol
+├── tools/                  # Sandbox, screenshot, server_check, command tools
+├── policies/               # Permisos de terminal, hooks y presupuesto de tokens
+├── observability/          # FlowTracer + store de eventos en SQLite
+├── memory/                 # Persistencia de ejecuciones y conversaciones
+├── mcps/                   # Clientes MCP configurables
+└── config/                 # Modelo, rutas y configuracion editable
+frontend/                   # Panel React (flujo de agentes, codigo, ajustes)</code></pre>
+
+---
+
+## Desafios y Aprendizajes
+
+- **El agente no se califica a si mismo**: que el modelo diga "termine" es una opinion. Por eso la verificacion se basa en evidencia (tests, build, `server_check`, capturas) y el roadmap separa un nodo de verificacion determinista de un revisor independiente.
+- **Bucles y procesos colgados**: los modelos tienden a repetir comandos fallidos o dejar servidores corriendo. Se resolvio con el bloqueo de llamadas identicas fallidas y con `server_check`, que garantiza el apagado.
+- **Delegacion asincrona engañosa**: con subagentes en segundo plano el orquestador no esperaba los informes ni recibia las preguntas de los hijos. Hacer la delegacion sincrona simplifico el flujo y permitio el human-in-the-loop en cualquier nivel.
+- **Coste del contexto**: el mayor ahorro vino de recortar prompts de sistema y resultados grandes de tools, no de cambiar de modelo.
+- **Rutas perdidas al compactar**: el `WORKDIR` se pierde si solo va en el primer mensaje y este se resume; se inyecta tambien en el prompt de sistema.
+
+---
+
+## Roadmap
+
+- **Motor intercambiable**: puerto `AgentEngine` para desacoplarse de strands-harness y adaptadores para Claude, Codex o un harness propio.
+- **Revision final**: checkpoint git por corrida con rollback, nodo VERIFICAR determinista, nodo REVISAR con veredicto estructurado y escalado a humano con evidencia.
+- **Tareas grandes**: flujo SDD (issue → spec con criterios de aceptacion → tests → implementacion) y plan por hitos persistente.
+- **Integraciones y seguridad**: sandbox en Docker, adaptador de GitHub que atienda issues y abra PRs, y una suite de evaluacion para medir cada cambio del harness.
